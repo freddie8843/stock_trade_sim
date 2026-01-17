@@ -3,77 +3,26 @@ import pandas as pd
 import numpy as np
 import time
 import pytz
+import os
 from datetime import datetime, time as dtime
+from colorama import Fore, Style, init
+from stocks import FORTUNE_500
+
+
+init(autoreset=True)
 
 # -----------------------------
 # CONFIG
 # -----------------------------
 
 CHECK_INTERVAL = 30
-TOP_N_TRENDS = 10   # show trends only for top N buy scores
+TOP_N_TRENDS = 10
+CSV_FILE = "stock_snapshot.csv"
+
+BUY_ALERT_THRESHOLD = 85
+PRICE_SPIKE_PCT = 3.0  # %
 
 BLOCKS = "▁▂▃▄▅▆▇█"
-
-# ~100 Fortune 500 / mega-cap stocks
-FORTUNE_500 = {
-    "AAPL": "Apple Inc.",
-    "MSFT": "Microsoft Corp.",
-    "GOOGL": "Alphabet Inc.",
-    "AMZN": "Amazon.com Inc.",
-    "META": "Meta Platforms Inc.",
-    "NVDA": "NVIDIA Corp.",
-    "TSLA": "Tesla Inc.",
-    "JPM": "JPMorgan Chase & Co.",
-    "V": "Visa Inc.",
-    "MA": "Mastercard Inc.",
-    "WMT": "Walmart Inc.",
-    "COST": "Costco Wholesale Corp.",
-    "HD": "Home Depot Inc.",
-    "KO": "Coca-Cola Co.",
-    "PEP": "PepsiCo Inc.",
-    "DIS": "Walt Disney Co.",
-    "NFLX": "Netflix Inc.",
-    "CSCO": "Cisco Systems Inc.",
-    "INTC": "Intel Corp.",
-    "AMD": "Advanced Micro Devices",
-    "IBM": "IBM Corp.",
-    "ORCL": "Oracle Corp.",
-    "CRM": "Salesforce Inc.",
-    "ADBE": "Adobe Inc.",
-    "BAC": "Bank of America",
-    "WFC": "Wells Fargo",
-    "GS": "Goldman Sachs",
-    "MS": "Morgan Stanley",
-    "UNH": "UnitedHealth Group",
-    "CVX": "Chevron Corp.",
-    "XOM": "Exxon Mobil",
-    "PFE": "Pfizer Inc.",
-    "MRK": "Merck & Co.",
-    "ABBV": "AbbVie Inc.",
-    "LLY": "Eli Lilly",
-    "AVGO": "Broadcom Inc.",
-    "QCOM": "Qualcomm Inc.",
-    "TXN": "Texas Instruments",
-    "NKE": "Nike Inc.",
-    "MCD": "McDonald's",
-    "UPS": "UPS",
-    "CAT": "Caterpillar",
-    "BA": "Boeing",
-    "GE": "General Electric",
-    "NOW": "ServiceNow",
-    "PLTR": "Palantir",
-    "SHOP": "Shopify",
-    "UBER": "Uber Technologies",
-    "ABNB": "Airbnb",
-    "BLK": "BlackRock",
-    "AXP": "American Express",
-    "VZ": "Verizon",
-    "TMUS": "T-Mobile",
-    "RTX": "RTX Corp.",
-    "LMT": "Lockheed Martin",
-    "AMAT": "Applied Materials",
-    "MU": "Micron Technology"
-}
 
 # -----------------------------
 # MARKET STATUS
@@ -82,10 +31,8 @@ FORTUNE_500 = {
 def is_us_market_open():
     eastern = pytz.timezone("US/Eastern")
     now = datetime.now(eastern)
-
     if now.weekday() >= 5:
         return False
-
     return dtime(9, 30) <= now.time() <= dtime(16, 0)
 
 # -----------------------------
@@ -96,78 +43,49 @@ def compute_rsi(series, period=14):
     delta = series.diff()
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-
-    avg_gain = gain.rolling(period).mean()
-    avg_loss = loss.rolling(period).mean()
-
-    rs = avg_gain / avg_loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.iloc[-1]
+    rs = gain.rolling(period).mean() / loss.rolling(period).mean()
+    return (100 - 100 / (1 + rs)).iloc[-1]
 
 def compute_scores(hist):
     close = hist["Close"]
-
-    if len(close) < 50:
+    if len(close) < 30:
         return 50, 50
 
-    sma_10 = close.rolling(10).mean().iloc[-1]
-    sma_30 = close.rolling(30).mean().iloc[-1]
+    sma10 = close.rolling(10).mean().iloc[-1]
+    sma30 = close.rolling(30).mean().iloc[-1]
     rsi = compute_rsi(close)
-    momentum = close.iloc[-1] - close.iloc[-10]
+    momentum = close.iloc[-1] - close.iloc[-5]
 
-    buy = 0
-    sell = 0
+    buy = sell = 0
+    if rsi < 30: buy += 40
+    elif rsi > 70: sell += 40
 
-    if rsi < 30:
-        buy += 40
-    elif rsi > 70:
-        sell += 40
+    if sma10 > sma30: buy += 30
+    else: sell += 30
 
-    if sma_10 > sma_30:
-        buy += 30
-    else:
-        sell += 30
-
-    if momentum > 0:
-        buy += 30
-    else:
-        sell += 30
+    if momentum > 0: buy += 30
+    else: sell += 30
 
     return min(buy, 100), min(sell, 100)
 
 # -----------------------------
-# SPARKLINE UTILS
+# SPARKLINES
 # -----------------------------
 
 def sparkline(data, max_points=20):
     if len(data) == 0:
         return ""
-
     if len(data) > max_points:
-        chunks = np.array_split(data, max_points)
-        data = [c.mean() for c in chunks]
+        data = [c.mean() for c in np.array_split(data, max_points)]
 
-    min_v = min(data)
-    max_v = max(data)
-
-    if max_v == min_v:
+    lo, hi = min(data), max(data)
+    if hi == lo:
         return BLOCKS[0] * len(data)
 
-    scaled = [
-        int((v - min_v) / (max_v - min_v) * (len(BLOCKS) - 1))
+    return "".join(
+        BLOCKS[int((v - lo) / (hi - lo) * (len(BLOCKS) - 1))]
         for v in data
-    ]
-
-    return "".join(BLOCKS[i] for i in scaled)
-
-def get_trends(ticker):
-    stock = yf.Ticker(ticker)
-    return {
-        "7d": stock.history(period="7d")["Close"],
-        "30d": stock.history(period="1mo")["Close"],
-        "6mo": stock.history(period="6mo")["Close"],
-        "1y": stock.history(period="1y")["Close"],
-    }
+    )
 
 # -----------------------------
 # DATA FETCH
@@ -177,74 +95,96 @@ def fetch_data():
     rows = []
 
     for ticker, company in FORTUNE_500.items():
-        try:
-            stock = yf.Ticker(ticker)
-            hist = stock.history(period="2d", interval="1m")
+        stock = yf.Ticker(ticker)
+        hist = stock.history(period="2d", interval="1m")
+        if hist.empty:
+            continue
 
-            if hist.empty:
-                continue
+        price = hist["Close"].iloc[-1]
+        prev = hist["Close"].iloc[-2]
+        pct_change = (price - prev) / prev * 100
 
-            price = round(hist["Close"].iloc[-1], 2)
-            buy, sell = compute_scores(hist)
+        buy, sell = compute_scores(hist)
 
-            rows.append({
-                "Ticker": ticker,
-                "Company": company,
-                "Live Price ($)": price,
-                "Buy Score": buy,
-                "Sell Score": sell
-            })
+        arrow = "▲" if price > prev else "▼"
+        color = Fore.GREEN if buy > sell else Fore.RED
 
-        except Exception as e:
-            print(f"[ERROR] {ticker}: {e}")
+        rows.append({
+            "Ticker": ticker,
+            "Company": company,
+            "Price": round(price, 2),
+            "Buy Score": buy,
+            "Sell Score": sell,
+            "Arrow": arrow,
+            "Color": color,
+            "Pct Change": round(pct_change, 2),
+        })
 
     df = pd.DataFrame(rows)
     df.sort_values(by=["Buy Score", "Sell Score"], ascending=[False, True], inplace=True)
     return df.reset_index(drop=True)
 
 # -----------------------------
-# MAIN LOOP
+# ALERTS
+# -----------------------------
+
+def check_alerts(df):
+    for _, r in df.iterrows():
+        if r["Buy Score"] >= BUY_ALERT_THRESHOLD:
+            print(Fore.YELLOW + f"⚠ BUY ALERT: {r['Ticker']} score {r['Buy Score']}")
+        if abs(r["Pct Change"]) >= PRICE_SPIKE_PCT:
+            print(Fore.MAGENTA + f"⚡ PRICE SPIKE: {r['Ticker']} {r['Pct Change']}%")
+
+# -----------------------------
+# CSV SAVE
+# -----------------------------
+
+def save_csv(df):
+    df_out = df.copy()
+    df_out["Timestamp"] = datetime.now()
+    header = not os.path.exists(CSV_FILE)
+    df_out.to_csv(CSV_FILE, mode="a", header=header, index=False)
+
+# -----------------------------
+# MAIN LOOP (LIVE DASHBOARD)
 # -----------------------------
 
 def main():
-    print("📈 US Stock Market Live Crawler (Ranked + Trendlines)\n")
     ran_once = False
 
     while True:
         open_now = is_us_market_open()
 
+        if open_now:
+            # Only clear screen when market is open
+            os.system("cls" if os.name == "nt" else "clear")
+
+        print("📈 US Stock Monitor")
+        print("Market:", "OPEN" if open_now else "CLOSED")
+        print(datetime.now(), "\n")
+
         if open_now or not ran_once:
-            print(f"\n🕒 Market {'OPEN' if open_now else 'CLOSED (one crawl)'}")
-            print(datetime.now(pytz.timezone("US/Eastern")), "\n")
-
             df = fetch_data()
-            print(df.to_string(index=False))
+            save_csv(df)
+            check_alerts(df)
 
-            # 🔥 TRENDLINES (Top N)
-            print("\n📊 Price Trends (Top Buy Scores)\n")
+            for _, r in df.iterrows():
+                print(
+                    r["Color"]
+                    + f"{r['Ticker']:5} {r['Arrow']} "
+                    + f"${r['Price']:>7}  "
+                    + f"Buy:{r['Buy Score']:>3}  "
+                    + f"Sell:{r['Sell Score']:>3}"
+                )
 
-            for _, row in df.head(TOP_N_TRENDS).iterrows():
-                ticker = row["Ticker"]
-                print(f"{ticker} — {row['Company']}")
-                print(f"Price: ${row['Live Price ($)']} | Buy: {row['Buy Score']} | Sell: {row['Sell Score']}")
-
-                try:
-                    trends = get_trends(ticker)
-                    for period, prices in trends.items():
-                        line = sparkline(prices.values)
-                        print(f"{period:<4}: {line}")
-                except Exception:
-                    print("Trend unavailable")
-
-                print()
+            print("\n📊 Trends (Top Buy Scores)\n")
+            for _, r in df.head(TOP_N_TRENDS).iterrows():
+                hist = yf.Ticker(r["Ticker"]).history(period="1mo")["Close"]
+                print(f"{r['Ticker']}: {sparkline(hist.values)}")
 
             ran_once = True
 
         time.sleep(CHECK_INTERVAL)
-
-# -----------------------------
-# ENTRY
-# -----------------------------
 
 if __name__ == "__main__":
     main()
